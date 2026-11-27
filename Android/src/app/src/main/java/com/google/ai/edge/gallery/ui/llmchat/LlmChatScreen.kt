@@ -17,6 +17,8 @@
 package com.google.ai.edge.gallery.ui.llmchat
 
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.util.Log
@@ -25,10 +27,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +72,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private const val TAG = "AGLlmChatScreen"
 
@@ -121,6 +127,7 @@ fun LlmChatScreen(
     showAudioPicker = showAudioPicker,
     showTextFilePicker = showTextFilePicker,
     getActiveSkills = getActiveSkills,
+    showDocumentLibrary = true,
   )
 }
 
@@ -249,6 +256,7 @@ fun ChatViewWrapper(
   skillCount: Int = 0,
   mcpCount: Int = 0,
   mcpToolsCount: Int = 0,
+  showDocumentLibrary: Boolean = false,
 ) {
   val context = LocalContext.current
   val task = modelManagerViewModel.getTaskById(id = taskId)!!
@@ -289,9 +297,16 @@ fun ChatViewWrapper(
         if (text.isNotEmpty()) {
           modelManagerViewModel.addTextInputHistory(text)
         }
+        val libraryContext = DocumentLibraryManager(context).buildContext(text)
+        val modelInput =
+          if (libraryContext.isNotBlank()) {
+            "$libraryContext\n\nسؤال المستخدم: $text"
+          } else {
+            text
+          }
         viewModel.generateResponse(
           model = model,
-          input = text,
+          input = modelInput,
           images = images,
           audioMessages = audioMessages,
           files = fileMessages,
@@ -411,7 +426,12 @@ fun ChatViewWrapper(
     skillCount = skillCount,
     mcpCount = mcpCount,
     modifier = modifier,
-    composableBelowMessageList = composableBelowMessageList,
+    composableBelowMessageList = { model ->
+      composableBelowMessageList(model)
+      if (showDocumentLibrary) {
+        DocumentLibraryPanel(context = context)
+      }
+    },
     showImagePicker = showImagePicker,
     emptyStateComposable = emptyStateComposable,
     allowEditingSystemPrompt = allowEditingSystemPrompt,
@@ -421,4 +441,69 @@ fun ChatViewWrapper(
     showAudioPicker = showAudioPicker,
     showTextFilePicker = showTextFilePicker,
   )
+}
+
+
+@Composable
+private fun DocumentLibraryPanel(context: android.content.Context) {
+  val manager = remember(context) { DocumentLibraryManager(context) }
+  var documents by remember { mutableStateOf(manager.getDocuments()) }
+  var status by remember { mutableStateOf("المكتبة محلية؛ الملفات النصية فقط حالياً") }
+  val scope = rememberCoroutineScope()
+  val picker =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        scope.launch {
+          val imported =
+            withContext(Dispatchers.IO) {
+              runCatching {
+                val name =
+                  context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+                  } ?: (uri.lastPathSegment ?: "مستند نصي")
+                val content =
+                  context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                    it.readText()
+                  } ?: error("تعذر قراءة الملف")
+                manager.addDocument(name, content)
+              }
+            }
+          imported.onSuccess {
+            documents = manager.getDocuments()
+            status = "تمت إضافة: ${it.name}"
+          }.onFailure {
+            status = "تعذرت إضافة الملف: ${it.message ?: "خطأ غير معروف"}"
+          }
+        }
+      }
+    }
+
+  Column(
+    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Text("مكتبة المستندات", style = MaterialTheme.typography.titleMedium)
+    Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Button(onClick = { picker.launch(arrayOf("text/plain", "text/markdown", "text/x-markdown")) }) {
+      Text("إضافة ملف نصي")
+    }
+    documents.forEach { document ->
+      androidx.compose.foundation.layout.Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text(document.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        androidx.compose.material3.TextButton(
+          onClick = {
+            manager.deleteDocument(document.id)
+            documents = manager.getDocuments()
+            status = "تم حذف المستند"
+          }
+        ) {
+          Text("حذف")
+        }
+      }
+    }
+  }
 }
